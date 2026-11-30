@@ -313,7 +313,7 @@ class NavigationResultRegistryTest {
                 val jobs = List(2) {
                     launch {
                         ready.incrementAndFetch()
-                        while (ready.load() < 2) Unit // start both claims at the same instant
+                        while (ready.load() < 2) { /* spin so both claims start at the same instant */ }
                         registry.results("k", String.serializer())
                             .collectRecordingClash(mutableListOf()) { received.incrementAndFetch() }
                     }
