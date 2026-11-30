@@ -26,6 +26,7 @@ kotlin {
                 implementation(Deps.Decompose.essentyLifecycle)
                 implementation(Deps.Decompose.essentyStateKeeper)
                 implementation(Deps.Kotlin.coroutines)
+                implementation(Deps.Kotlin.atomicfu)
                 implementation(Deps.Compose.jetbrainsRuntime)
                 implementation(Deps.Serialization.core)
             }

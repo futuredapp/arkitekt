@@ -13,6 +13,7 @@ object Versions {
     const val kotlin = "2.4.0"
     const val ksp = "2.3.5"
     const val coroutines = "1.10.2"
+    const val atomicfu = "0.28.0"
 
     // core
     const val appcompat = "1.6.1"
