@@ -13,6 +13,7 @@ object Versions {
     const val kotlin = "2.4.0"
     const val ksp = "2.3.5"
     const val coroutines = "1.10.2"
+    const val atomicfu = "0.28.0"
 
     // core
     const val appcompat = "1.6.1"
@@ -46,8 +47,8 @@ object Versions {
     const val robolectric = "4.16.1"
 
     // decompose
-    const val decompose = "3.4.0"
-    const val essenty = "2.5.0"
+    const val decompose = "3.6.2"
+    const val essenty = "2.7.1"
     const val koin = "4.2.0-beta2"
     const val kermit = "2.0.4"
     const val jetbrainsComposeRuntime = "1.11.0-alpha01"

@@ -2,13 +2,22 @@ package app.futured.arkitekt.decompose.navigation
 
 import com.arkivanov.essenty.statekeeper.SerializableContainer
 import com.arkivanov.essenty.statekeeper.StateKeeper
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.job
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.MapSerializer
@@ -105,10 +114,18 @@ interface NavigationResultRegistry {
      * Returns a cold [Flow] of results for [key].
      *
      * On collection it first replays a single pending value if one exists (from this process or
-     * restored after process death), clears it (consume-once), then forwards live emissions. Only a
-     * single collector per key may be active at a time.
+     * restored after process death), clears it (consume-once), then forwards live emissions. A value
+     * whose collector is cancelled before handling it stays pending for the next collector.
      *
-     * @throws IllegalStateException if [key] already has an active collector.
+     * Only one collector per key owns it at a time. A collector attaching while another one holds the
+     * key takes over once the holder finishes: a destination recreated in place (its successor is
+     * created before the outgoing one is destroyed) hands the key over this way, and the outgoing
+     * collector may stay subscribed briefly until its cancellation completes.
+     *
+     * Must be collected from a coroutine with a [kotlinx.coroutines.Job]; the job identifies the owner.
+     *
+     * @throws IllegalStateException in the newer collector if a result is sent while two active
+     * collectors share [key] (result keys must be unique across concurrently-active destinations).
      */
     fun <T : Any> results(key: String, serializer: KSerializer<T>): Flow<T>
 }
@@ -127,6 +144,14 @@ fun NavigationResultRegistry(stateKeeper: StateKeeper): NavigationResultRegistry
  */
 internal class DefaultNavigationResultRegistry(stateKeeper: StateKeeper) : NavigationResultRegistry {
 
+    private companion object {
+        private const val STATE_KEY = "arkitekt.navigation.results"
+        private val mapSerializer = MapSerializer(serializer<String>(), SerializableContainer.serializer())
+    }
+
+    /** Guards the maps below: senders, collectors and state saving may run on different threads. */
+    private val lock = SynchronizedObject()
+
     /**
      * Undelivered results, each held as a lazily (de)serialized [SerializableContainer]. This map is
      * the source of truth for durability and is persisted via [StateKeeper].
@@ -141,51 +166,92 @@ internal class DefaultNavigationResultRegistry(stateKeeper: StateKeeper) : Navig
      */
     private val liveFlows = mutableMapOf<String, MutableSharedFlow<Any>>()
 
-    /** The job of each key's active collector, used to fail fast on genuine key collisions. */
+    /** The job of each key's owning collector, used to detect genuine key collisions. */
     private val activeCollectors = mutableMapOf<String, Job>()
 
     init {
-        stateKeeper.register(STATE_KEY, mapSerializer) { pending.toMap() }
+        stateKeeper.register(STATE_KEY, mapSerializer) { synchronized(lock) { pending.toMap() } }
     }
 
     override suspend fun <T : Any> send(key: String, value: T, serializer: KSerializer<T>) {
         // Persist for durability, then notify any active collector.
-        pending[key] = SerializableContainer(value, serializer)
+        synchronized(lock) { pending[key] = SerializableContainer(value, serializer) }
         liveFlow(key).emit(value)
     }
 
     override fun <T : Any> results(key: String, serializer: KSerializer<T>): Flow<T> = flow {
         val collector = currentCoroutineContext().job
-        // A dying collector releases its key in the `finally` below, which is dispatched a tick after
-        // its scope was cancelled — but a destination recreated in place (e.g. `bringToFront` with a
-        // reseeded configuration) attaches its successor's collector on that very tick. A holder that
-        // is no longer active is therefore taken over rather than collided with; only a live holder
-        // is a genuine key clash.
-        val holder = activeCollectors[key]
-        check(holder == null || !holder.isActive) {
-            "Result key '$key' already has an active collector — result keys must be unique " +
-                "across concurrently-active destinations"
-        }
-        activeCollectors[key] = collector
+        val live = liveFlow(key)
+        claim(key, collector, live)
         try {
             // 1. Replay a pending value (this process or restored after death) exactly once.
-            pending.remove(key)?.consume(serializer)?.let { emit(it) }
+            synchronized(lock) { pending.remove(key) }?.consume(serializer)?.let { deliver(key, it, serializer) }
             // 2. Forward live emissions, clearing the durable copy as each is delivered so a later
             //    process death cannot replay an already-consumed value.
-            liveFlow(key).collect { value ->
-                pending.remove(key)
+            live.collect { value ->
+                synchronized(lock) { pending.remove(key) }
                 @Suppress("UNCHECKED_CAST")
-                emit(value as T)
+                deliver(key, value as T, serializer)
             }
         } finally {
-            // The successor of a handover may already own the key; release it only when it is ours.
-            if (activeCollectors[key] === collector) {
-                activeCollectors.remove(key)
+            synchronized(lock) {
+                // The successor of a handover may already own the key; release it only when it is ours.
+                if (activeCollectors[key] === collector) activeCollectors.remove(key)
             }
         }
     }
 
-    private fun liveFlow(key: String): MutableSharedFlow<Any> =
+    /**
+     * Makes [collector] the owner of [key].
+     *
+     * A destination recreated in place (e.g. `bringToFront` with a reseeded configuration) attaches
+     * its successor's collector while the outgoing one still holds the key: Decompose creates the new
+     * child before destroying the old one. A holder that is no longer active is taken over at once.
+     * A still-active holder is waited for, since an eagerly started successor runs before the
+     * outgoing child is destroyed. Only a result sent while both are active proves a genuine clash.
+     */
+    private suspend fun claim(key: String, collector: Job, live: Flow<Any>) {
+        while (true) {
+            val holder = synchronized(lock) {
+                val holder = activeCollectors[key]?.takeIf { it.isActive }
+                if (holder == null) activeCollectors[key] = collector
+                holder
+            } ?: return
+            check(holder !== collector) { "Result key '$key' is already collected by this coroutine" }
+            coroutineScope {
+                val clash = launch(start = CoroutineStart.UNDISPATCHED) {
+                    live.first()
+                    check(!holder.isActive) {
+                        "Result key '$key' already has an active collector — result keys must be unique " +
+                            "across concurrently-active destinations"
+                    }
+                }
+                holder.join()
+                clash.cancel()
+            }
+        }
+    }
+
+    /**
+     * Emits [value] downstream. If the collector is cancelled before it finished handling the value
+     * (its destination was destroyed), the value is put back for a successor unless a newer result
+     * has superseded it.
+     */
+    private suspend fun <T : Any> FlowCollector<T>.deliver(key: String, value: T, serializer: KSerializer<T>) {
+        try {
+            emit(value)
+        } catch (e: CancellationException) {
+            // `first()` and friends abort with a CancellationException after handling the value.
+            if (currentCoroutineContext().isActive) throw e
+            val restored = synchronized(lock) {
+                (key !in pending).also { if (it) pending[key] = SerializableContainer(value, serializer) }
+            }
+            if (restored) liveFlow(key).tryEmit(value)
+            throw e
+        }
+    }
+
+    private fun liveFlow(key: String): MutableSharedFlow<Any> = synchronized(lock) {
         liveFlows.getOrPut(key) {
             MutableSharedFlow(
                 replay = 0,
@@ -193,9 +259,5 @@ internal class DefaultNavigationResultRegistry(stateKeeper: StateKeeper) : Navig
                 onBufferOverflow = BufferOverflow.DROP_OLDEST,
             )
         }
-
-    private companion object {
-        private const val STATE_KEY = "arkitekt.navigation.results"
-        private val mapSerializer = MapSerializer(serializer<String>(), SerializableContainer.serializer())
     }
 }

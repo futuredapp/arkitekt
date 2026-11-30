@@ -18,6 +18,7 @@ object Deps {
 
         const val coroutines = "org.jetbrains.kotlinx:kotlinx-coroutines-core:${Versions.coroutines}"
         const val coroutinesAndroid = "org.jetbrains.kotlinx:kotlinx-coroutines-android:${Versions.coroutines}"
+        const val atomicfu = "org.jetbrains.kotlinx:atomicfu:${Versions.atomicfu}"
     }
 
     object DI {
